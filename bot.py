@@ -1,28 +1,18 @@
 
 import os
+import re
 import discord
 from discord.ext import commands
 from discord import app_commands
 
-# ==================================================
-# ESCROW AUTO MM - PRIVATE TICKET MANAGEMENT BOT
-# ==================================================
+# ================= CONFIGURATION =================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
-# YOUR SERVER SETTINGS
 TICKET_CATEGORY_ID = 1586761839541231878
 STAFF_ROLE_IDS = [1586762500744028302]
 PANEL_CHANNEL_ID = 1586764285592211607
 
-# Keep blank as requested
-PAYMENT_ADDRESS = ""
-
-# IMAGE FILES
-PFP_PATH = "assets/pfp.png"
-BANNER_PATH = "assets/banner.png"
-
-# COIN OPTIONS
 COINS = {
     "Bitcoin": "btc",
     "Ethereum": "eth",
@@ -35,318 +25,214 @@ COINS = {
     "USDT (BEP-20)": "usdt-bep20",
 }
 
-# Temporary ticket data
+# Demo-only temporary ticket data.
+# Data resets if the bot restarts.
 deals = {}
 
-
-# ==================================================
-# BOT SETUP
-# ==================================================
-
 intents = discord.Intents.default()
+intents.guilds = True
 intents.members = True
 intents.message_content = True
 
-
-class EscrowBot(commands.Bot):
-
-    async def setup_hook(self):
-        self.add_view(PanelView())
-        self.add_view(RoleView())
-        self.add_view(CloseTicketView())
-
-        try:
-            synced = await self.tree.sync()
-            print(f"Synced {len(synced)} slash commands.")
-        except Exception as error:
-            print("Command sync error:", error)
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 
-bot = EscrowBot(
-    command_prefix="!",
-    intents=intents
-)
-
-
-# ==================================================
-# PERMISSION CHECKS
-# ==================================================
+# ================= HELPERS =================
 
 def is_staff(member):
-
-    if not isinstance(member, discord.Member):
-        return False
-
-    if member.guild_permissions.administrator:
-        return True
-
-    if member.guild_permissions.manage_channels:
-        return True
-
-    return any(
-        role.id in STAFF_ROLE_IDS
-        for role in member.roles
+    return (
+        member.guild_permissions.administrator
+        or any(role.id in STAFF_ROLE_IDS for role in member.roles)
     )
 
 
-def is_participant(member, deal):
+def get_deal(channel_id):
+    return deals.get(channel_id)
 
-    return member.id in (
-        deal["creator"],
-        deal["trader"]
+
+def participant(deal, user_id):
+    return user_id in (deal["user1"], deal["user2"])
+
+
+def find_member(guild, search):
+    search = search.strip().lstrip("@")
+
+    if search.isdigit():
+        return guild.get_member(int(search))
+
+    search = search.casefold()
+
+    for member in guild.members:
+        names = [
+            member.name.casefold(),
+            member.display_name.casefold(),
+            str(member).casefold(),
+        ]
+
+        if search in names:
+            return member
+
+    return None
+
+
+async def send_step(channel, title, description):
+    await channel.send(f"**{title}**\n{description}")
+
+
+# ================= TICKET CREATION MODAL =================
+
+class DealModal(discord.ui.Modal, title="Create Deal Ticket"):
+
+    trader = discord.ui.TextInput(
+        label="Trader username",
+        placeholder="Enter exact Discord username",
+        max_length=100
     )
 
-
-# ==================================================
-# PRIVATE TICKET PERMISSIONS
-# ==================================================
-
-def make_ticket_permissions(guild, creator, trader):
-
-    overwrites = {
-        guild.default_role:
-            discord.PermissionOverwrite(
-                view_channel=False
-            ),
-
-        creator:
-            discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True
-            ),
-
-        trader:
-            discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True
-            ),
-
-        guild.me:
-            discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                manage_channels=True,
-                manage_messages=True
-            )
-    }
-
-    # Configured staff role access
-    for role_id in STAFF_ROLE_IDS:
-
-        role = guild.get_role(role_id)
-
-        if role:
-            overwrites[role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                manage_messages=True
-            )
-
-    # Administrator roles
-    for role in guild.roles:
-
-        if role.permissions.administrator:
-
-            overwrites[role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True
-            )
-
-    return overwrites
-
-
-# ==================================================
-# DELETE TICKET BUTTON
-# ==================================================
-
-class CloseTicketView(discord.ui.View):
-
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(
-        label="Delete Ticket",
-        emoji="🗑️",
-        style=discord.ButtonStyle.danger,
-        custom_id="ticket_delete"
+    user1_giving = discord.ui.TextInput(
+        label="What are you giving?",
+        placeholder="Describe your side of the deal",
+        max_length=500,
+        style=discord.TextStyle.paragraph
     )
-    async def delete_ticket(self, interaction, button):
 
-        if not is_staff(interaction.user):
+    user2_giving = discord.ui.TextInput(
+        label="What is the trader giving?",
+        placeholder="Describe the trader's side",
+        max_length=500,
+        style=discord.TextStyle.paragraph
+    )
 
-            return await interaction.response.send_message(
-                "Only authorized staff can delete tickets.",
-                ephemeral=True
-            )
-
-        await interaction.response.send_message(
-            "Ticket will be deleted in 5 seconds."
-        )
-
-        import asyncio
-        await asyncio.sleep(5)
-
-        await interaction.channel.delete()
-
-
-# ==================================================
-# DEAL CREATION MODAL
-# ==================================================
-
-class DealModal(discord.ui.Modal):
-
-    def __init__(self, coin):
-
-        super().__init__(title="Create Deal Ticket")
-
-        self.coin = coin
-
-        self.trader_id = discord.ui.TextInput(
-            label="Trader Discord User ID",
-            placeholder="Enter numeric Discord user ID",
-            max_length=25
-        )
-
-        self.giving = discord.ui.TextInput(
-            label="What are you giving?",
-            style=discord.TextStyle.paragraph,
-            max_length=500
-        )
-
-        self.receiving = discord.ui.TextInput(
-            label="What is your trader giving?",
-            style=discord.TextStyle.paragraph,
-            max_length=500
-        )
-
-        self.add_item(self.trader_id)
-        self.add_item(self.giving)
-        self.add_item(self.receiving)
-
-    async def on_submit(self, interaction):
+    async def on_submit(self, interaction: discord.Interaction):
 
         guild = interaction.guild
         creator = interaction.user
 
-        try:
+        trader = find_member(guild, str(self.trader.value))
 
-            trader = await guild.fetch_member(
-                int(self.trader_id.value)
-            )
-
-        except (ValueError, discord.NotFound, discord.HTTPException):
-
-            return await interaction.response.send_message(
-                "Trader not found. Enter a valid server member ID.",
+        if trader is None:
+            await interaction.response.send_message(
+                "Trader not found. Enter their exact server username.",
                 ephemeral=True
             )
+            return
 
-        if trader.id == creator.id:
-
-            return await interaction.response.send_message(
-                "You cannot select yourself.",
+        if trader.id == creator.id or trader.bot:
+            await interaction.response.send_message(
+                "Please enter another server member.",
                 ephemeral=True
             )
+            return
 
         category = guild.get_channel(TICKET_CATEGORY_ID)
 
-        if not isinstance(category, discord.CategoryChannel):
-
-            return await interaction.response.send_message(
+        if category is None:
+            await interaction.response.send_message(
                 "Ticket category not found. Check the category ID.",
                 ephemeral=True
             )
+            return
 
-        prefix = COINS[self.coin]
-
-        channel_name = (
-            f"{prefix}-{creator.name}"
-        ).lower()[:90]
-
-        overwrites = make_ticket_permissions(
-            guild,
-            creator,
-            trader
-        )
-
-        try:
-
-            channel = await guild.create_text_channel(
-                name=channel_name,
-                category=category,
-                overwrites=overwrites,
-                reason="New private demo ticket"
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(
+                view_channel=False
+            ),
+            creator: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True
+            ),
+            trader: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                manage_channels=True,
+                read_message_history=True
             )
-
-        except discord.HTTPException:
-
-            return await interaction.response.send_message(
-                "Ticket creation failed. Check bot permissions.",
-                ephemeral=True
-            )
-
-        deals[channel.id] = {
-            "coin": self.coin,
-            "creator": creator.id,
-            "trader": trader.id,
-            "giving": self.giving.value,
-            "receiving": self.receiving.value,
-            "roles": {}
         }
 
-        embed = discord.Embed(
-            title="ESCROW MMs | Deal Ticket",
-            description=(
-                f"Welcome {creator.mention} and {trader.mention}!\n\n"
-                f"**Selected Coin:** {self.coin}\n\n"
-                f"**Creator is giving:**\n{self.giving.value}\n\n"
-                f"**Trader is giving:**\n{self.receiving.value}\n\n"
-                "**Select your roles below.**\n\n"
-                "This ticket is for private deal coordination "
-                "and demo review only. No payments are processed."
-            ),
-            color=discord.Color.gold()
+        for role_id in STAFF_ROLE_IDS:
+            role = guild.get_role(role_id)
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True,
+                    manage_channels=True
+                )
+
+        prefix = COINS[interaction.data["components"][0]["components"][0]["value"]] if False else "deal"
+
+        # Coin is passed by the dropdown callback.
+        coin = getattr(self, "coin", "Bitcoin")
+        prefix = COINS[coin]
+
+        safe_name = re.sub(
+            r"[^a-z0-9-]",
+            "-",
+            creator.name.lower()
+        )[:35]
+
+        channel = await guild.create_text_channel(
+            name=f"{prefix}-{safe_name}",
+            category=category,
+            overwrites=overwrites
         )
 
-        await channel.send(
-            content=f"{creator.mention} {trader.mention}",
-            embed=embed,
-            view=RoleView()
-        )
-
-        await channel.send(
-            "Ticket management:",
-            view=CloseTicketView()
-        )
+        deals[channel.id] = {
+            "user1": creator.id,
+            "user2": trader.id,
+            "coin": coin,
+            "giving1": str(self.user1_giving.value),
+            "giving2": str(self.user2_giving.value),
+            "sender": None,
+            "receiver": None,
+            "amount": None,
+            "confirmed": set(),
+            "reference": None,
+            "status": "OPEN"
+        }
 
         await interaction.response.send_message(
-            f"Ticket created: {channel.mention}",
+            f"Your ticket is ready: {channel.mention}",
             ephemeral=True
         )
 
+        # Message 1: User 1 details
+        await send_step(
+            channel,
+            "USER 1 DEAL DETAILS",
+            f"User 1: {creator.mention}\nGiving: {self.user1_giving.value}"
+        )
 
-# ==================================================
-# COIN DROPDOWN
-# ==================================================
+        # Message 2: User 2 details
+        await send_step(
+            channel,
+            "USER 2 DEAL DETAILS",
+            f"User 2: {trader.mention}\nGiving: {self.user2_giving.value}"
+        )
+
+        # Message 3: Role selection
+        await send_step(
+            channel,
+            "SELECT YOUR ROLES",
+            "Choose whether you are the Sender or Receiver."
+        )
+
+        await channel.send(view=RoleView())
+
+
+# ================= PANEL DROPDOWN =================
 
 class CoinSelect(discord.ui.Select):
 
     def __init__(self):
-
         options = [
-            discord.SelectOption(
-                label=coin,
-                value=coin
-            )
+            discord.SelectOption(label=coin, value=coin)
             for coin in COINS
         ]
 
@@ -354,206 +240,560 @@ class CoinSelect(discord.ui.Select):
             placeholder="Make a selection",
             min_values=1,
             max_values=1,
-            options=options,
-            custom_id="coin_dropdown"
+            options=options
         )
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
 
-        await interaction.response.send_modal(
-            DealModal(self.values[0])
-        )
+        modal = DealModal()
+        modal.coin = self.values[0]
+
+        await interaction.response.send_modal(modal)
 
 
 class PanelView(discord.ui.View):
 
     def __init__(self):
-
         super().__init__(timeout=None)
         self.add_item(CoinSelect())
 
 
-# ==================================================
-# SENDER / RECEIVER / RESET
-# ==================================================
+# ================= ROLE SELECTION =================
 
 class RoleView(discord.ui.View):
 
     def __init__(self):
-
         super().__init__(timeout=None)
 
-    async def select_role(self, interaction, role):
+    async def assign_role(self, interaction, role):
 
-        deal = deals.get(interaction.channel_id)
+        deal = get_deal(interaction.channel_id)
 
-        if not deal:
-
-            return await interaction.response.send_message(
-                "Deal data unavailable. Contact staff.",
-                ephemeral=True
-            )
-
-        if not is_participant(interaction.user, deal):
-
-            return await interaction.response.send_message(
+        if not deal or not participant(deal, interaction.user.id):
+            await interaction.response.send_message(
                 "You are not a participant in this ticket.",
                 ephemeral=True
             )
+            return
 
-        if role in deal["roles"].values():
-
-            return await interaction.response.send_message(
-                "This role has already been selected.",
+        if deal["sender"] is not None and deal["receiver"] is not None:
+            await interaction.response.send_message(
+                "Both roles have already been selected.",
                 ephemeral=True
             )
+            return
 
-        deal["roles"][interaction.user.id] = role
+        other_role = "receiver" if role == "sender" else "sender"
+
+        if deal[other_role] == interaction.user.id:
+            await interaction.response.send_message(
+                "You already have the opposite role.",
+                ephemeral=True
+            )
+            return
+
+        if deal[role] not in (None, interaction.user.id):
+            await interaction.response.send_message(
+                "Another participant already selected this role.",
+                ephemeral=True
+            )
+            return
+
+        deal[role] = interaction.user.id
 
         await interaction.response.send_message(
-            f"You selected **{role}**.",
+            f"You selected **{role.title()}**.",
             ephemeral=True
         )
 
-        if len(deal["roles"]) == 2:
+        if deal["sender"] and deal["receiver"]:
 
-            await interaction.channel.send(
-                "Both participants have selected their roles.\n"
-                "Role selection is complete."
+            sender = interaction.guild.get_member(deal["sender"])
+            receiver = interaction.guild.get_member(deal["receiver"])
+
+            await send_step(
+                interaction.channel,
+                "ROLES SELECTED",
+                f"Sender: {sender.mention}\nReceiver: {receiver.mention}"
             )
+
+            # Separate private message to receiver.
+            try:
+                await receiver.send(
+                    "Ticket notification: You are the Receiver. "
+                    "For this demo workflow, do not send anything. "
+                    "Wait for the next instructions."
+                )
+            except discord.Forbidden:
+                await interaction.channel.send(
+                    "Receiver DM could not be delivered. "
+                    "Please check their Discord privacy settings."
+                )
+
+            await send_step(
+                interaction.channel,
+                "USD AMOUNT",
+                f"{sender.mention}, use the button below to enter "
+                "the agreed demo amount."
+            )
+
+            await interaction.channel.send(view=AmountView())
 
     @discord.ui.button(
         label="Sender",
-        style=discord.ButtonStyle.primary,
-        custom_id="select_sender"
+        style=discord.ButtonStyle.primary
     )
     async def sender(self, interaction, button):
-
-        await self.select_role(interaction, "Sender")
+        await self.assign_role(interaction, "sender")
 
     @discord.ui.button(
         label="Receiver",
-        style=discord.ButtonStyle.success,
-        custom_id="select_receiver"
+        style=discord.ButtonStyle.success
     )
     async def receiver(self, interaction, button):
-
-        await self.select_role(interaction, "Receiver")
+        await self.assign_role(interaction, "receiver")
 
     @discord.ui.button(
         label="Reset",
-        style=discord.ButtonStyle.secondary,
-        custom_id="reset_roles"
+        style=discord.ButtonStyle.secondary
     )
     async def reset(self, interaction, button):
 
-        deal = deals.get(interaction.channel_id)
+        deal = get_deal(interaction.channel_id)
 
-        if not deal:
-
-            return await interaction.response.send_message(
-                "Deal data unavailable.",
+        if not deal or not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Staff only.",
                 ephemeral=True
             )
+            return
 
-        if not is_participant(interaction.user, deal):
-
-            return await interaction.response.send_message(
-                "Participants only.",
-                ephemeral=True
-            )
-
-        deal["roles"] = {}
+        deal["sender"] = None
+        deal["receiver"] = None
+        deal["amount"] = None
+        deal["confirmed"] = set()
 
         await interaction.response.send_message(
-            "Roles reset. Both participants can select again."
+            "Demo roles and amount confirmation have been reset."
         )
 
 
-# ==================================================
-# PANEL COMMAND
-# ==================================================
+# ================= AMOUNT MODAL =================
 
-@bot.tree.command(
-    name="panel",
-    description="Post the ESCROW MMs ticket panel"
-)
-@app_commands.guild_only()
-async def panel(interaction: discord.Interaction):
+class AmountModal(discord.ui.Modal, title="Enter Demo USD Amount"):
 
-    if interaction.channel_id != PANEL_CHANNEL_ID:
+    amount = discord.ui.TextInput(
+        label="Agreed amount in USD",
+        placeholder="Example: 13.00",
+        max_length=12
+    )
 
-        return await interaction.response.send_message(
-            "Please use /panel in the designated panel channel.",
+    async def on_submit(self, interaction):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or interaction.user.id != deal["sender"]:
+            await interaction.response.send_message(
+                "Only the Sender can enter the amount.",
+                ephemeral=True
+            )
+            return
+
+        try:
+            value = float(str(self.amount.value).strip())
+
+            if value <= 0 or value > 1000000:
+                raise ValueError
+
+            formatted = f"{value:.2f}"
+
+        except ValueError:
+            await interaction.response.send_message(
+                "Enter a valid positive USD amount.",
+                ephemeral=True
+            )
+            return
+
+        deal["amount"] = formatted
+        deal["confirmed"] = set()
+
+        await interaction.response.send_message(
+            f"Demo amount entered: **${formatted}**"
+        )
+
+        await send_step(
+            interaction.channel,
+            "CONFIRM THE DEAL AMOUNT",
+            f"Agreed demo amount: **${formatted}**\n"
+            "Both participants must confirm this amount."
+        )
+
+        await interaction.channel.send(view=ConfirmView())
+
+
+class AmountView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Enter USD Amount",
+        style=discord.ButtonStyle.primary
+    )
+    async def enter(self, interaction, button):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or interaction.user.id != deal["sender"]:
+            await interaction.response.send_message(
+                "Only the Sender can use this button.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_modal(AmountModal())
+
+
+# ================= BOTH PARTICIPANTS CONFIRM =================
+
+class ConfirmView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def confirm(self, interaction):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or not participant(deal, interaction.user.id):
+            await interaction.response.send_message(
+                "Only deal participants can confirm.",
+                ephemeral=True
+            )
+            return
+
+        if not deal["amount"]:
+            await interaction.response.send_message(
+                "No demo amount has been entered.",
+                ephemeral=True
+            )
+            return
+
+        deal["confirmed"].add(interaction.user.id)
+
+        await interaction.response.send_message(
+            "Your confirmation has been recorded.",
             ephemeral=True
         )
 
-    embed = discord.Embed(
-        title="ESCROW MMs",
-        description=(
-            "Deals $250+: 1%\n"
-            "Deals under $250: $2\n"
-            "Deals under $50 are FREE\n"
-            "USDT & USDC has $1 subcharge\n\n"
-            "Press the dropdown below to select & initiate a deal involving:\n"
-            "Bitcoin, Ethereum, Litecoin, Solana, USDT (ERC-20), "
-            "USDC (ERC-20), USDT (SOL), USDC (SOL), USDT (BEP-20)."
-        ),
-        color=discord.Color.gold()
+        if deal["confirmed"] == {deal["user1"], deal["user2"]}:
+
+            await send_step(
+                interaction.channel,
+                "BOTH PARTICIPANTS CONFIRMED",
+                "Both participants confirmed the demo amount."
+            )
+
+            # Separate Deal Summary message.
+            await send_step(
+                interaction.channel,
+                "DEAL SUMMARY",
+                f"Coin: {deal['coin']}\n"
+                f"Agreed demo amount: **${deal['amount']}**\n"
+                "P.Address: \n"
+                "Status: DEMO ONLY — NOT A PAYMENT CONFIRMATION"
+            )
+
+    @discord.ui.button(
+        label="Correct",
+        style=discord.ButtonStyle.success
+    )
+    async def correct(self, interaction, button):
+        await self.confirm(interaction)
+
+    @discord.ui.button(
+        label="Incorrect",
+        style=discord.ButtonStyle.danger
+    )
+    async def incorrect(self, interaction, button):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or not participant(deal, interaction.user.id):
+            await interaction.response.send_message(
+                "Only deal participants can use this button.",
+                ephemeral=True
+            )
+            return
+
+        deal["amount"] = None
+        deal["confirmed"] = set()
+
+        await interaction.response.send_message(
+            "Amount confirmation reset. The Sender must enter it again."
+        )
+
+        sender = interaction.guild.get_member(deal["sender"])
+
+        await interaction.channel.send(
+            f"{sender.mention}, please enter the demo amount again.",
+            view=AmountView()
+        )
+
+
+# ================= STAFF REVIEW =================
+
+class ReviewModal(discord.ui.Modal, title="Demo Review Reference"):
+
+    reference = discord.ui.TextInput(
+        label="Review reference ID",
+        placeholder="Enter a reference for manual review",
+        max_length=100
     )
 
-    files = []
+    async def on_submit(self, interaction):
 
-    if os.path.exists(PFP_PATH):
+        deal = get_deal(interaction.channel_id)
 
-        embed.set_thumbnail(
-            url="attachment://pfp.png"
-        )
-
-        files.append(
-            discord.File(
-                PFP_PATH,
-                filename="pfp.png"
+        if not deal or not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Staff only.",
+                ephemeral=True
             )
+            return
+
+        deal["reference"] = str(self.reference.value).strip()
+        deal["status"] = "UNCONFIRMED"
+
+        await interaction.response.send_message(
+            "Manual review reference recorded."
         )
 
-    if os.path.exists(BANNER_PATH):
-
-        embed.set_image(
-            url="attachment://banner.png"
+        await send_step(
+            interaction.channel,
+            "TRANSACTION REVIEW",
+            f"Transaction ID: {deal['reference']}\n"
+            "Status: (1/2) UNCONFIRMED\n"
+            "This bot does not verify blockchain payments."
         )
 
-        files.append(
-            discord.File(
-                BANNER_PATH,
-                filename="banner.png"
+        await interaction.channel.send(view=StaffDecisionView())
+
+
+class ReviewButtonView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Open Review Form",
+        style=discord.ButtonStyle.primary
+    )
+    async def review(self, interaction, button):
+
+        if not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Staff only.",
+                ephemeral=True
             )
+            return
+
+        await interaction.response.send_modal(ReviewModal())
+
+
+class StaffDecisionView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Release (Demo)",
+        style=discord.ButtonStyle.success
+    )
+    async def release(self, interaction, button):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Staff only.",
+                ephemeral=True
+            )
+            return
+
+        deal["status"] = "DEMO RELEASED — NO TRANSFER"
+        await interaction.response.send_message(
+            "Demo ticket status changed to RELEASED. "
+            "No funds were moved."
         )
+
+        await send_step(
+            interaction.channel,
+            "DEMO STATUS",
+            "RELEASED — NO CRYPTOCURRENCY WAS TRANSFERRED."
+        )
+
+    @discord.ui.button(
+        label="Cancel",
+        style=discord.ButtonStyle.danger
+    )
+    async def cancel(self, interaction, button):
+
+        deal = get_deal(interaction.channel_id)
+
+        if not deal or not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Staff only.",
+                ephemeral=True
+            )
+            return
+
+        deal["status"] = "CANCELLED"
+
+        await interaction.response.send_message(
+            "Demo ticket has been cancelled."
+        )
+
+        await send_step(
+            interaction.channel,
+            "DEAL CANCELLED",
+            "The demo ticket has been marked as cancelled."
+        )
+
+
+# ================= DELETE TICKET =================
+
+class DeleteView(discord.ui.View):
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Delete Ticket",
+        style=discord.ButtonStyle.danger
+    )
+    async def delete(self, interaction, button):
+
+        if not is_staff(interaction.user):
+            await interaction.response.send_message(
+                "Only staff can delete this ticket.",
+                ephemeral=True
+            )
+            return
+
+        deals.pop(interaction.channel_id, None)
+
+        await interaction.response.send_message(
+            "Deleting ticket..."
+        )
+
+        await interaction.channel.delete(
+            reason=f"Ticket deleted by {interaction.user}"
+        )
+
+
+# ================= COMMANDS =================
+
+@bot.tree.command(
+    name="panel",
+    description="Post the deal ticket panel"
+)
+async def panel(interaction: discord.Interaction):
+
+    if interaction.channel_id != PANEL_CHANNEL_ID:
+        await interaction.response.send_message(
+            "Use this command in the configured panel channel.",
+            ephemeral=True
+        )
+        return
+
+    if not is_staff(interaction.user):
+        await interaction.response.send_message(
+            "Staff only.",
+            ephemeral=True
+        )
+        return
 
     await interaction.response.send_message(
-        embed=embed,
-        view=PanelView(),
-        files=files
+        "Panel posted.",
+        ephemeral=True
+    )
+
+    await interaction.channel.send(
+        "**ESCROW MMs**\n\n"
+        "Deals $250+: 1%\n"
+        "Deals under $250: $2\n"
+        "Deals under $50 are FREE\n"
+        "USDT & USDC has $1 subcharge\n\n"
+        "Press the dropdown below to select & initiate a deal "
+        "involving:\n"
+        "Bitcoin, Ethereum, Litecoin, Solana, USDT (ERC-20), "
+        "USDC (ERC-20), USDT (SOL), USDC (SOL), USDT (BEP-20).\n\n"
+        "Make a selection",
+        view=PanelView()
     )
 
 
-# ==================================================
-# START BOT
-# ==================================================
+@bot.command(name="cfd")
+async def cfd(ctx, channel: discord.TextChannel = None):
+
+    if not is_staff(ctx.author):
+        await ctx.reply("Staff only.")
+        return
+
+    if channel is None:
+        await ctx.reply("Usage: `!cfd #ticket`")
+        return
+
+    if channel.id not in deals:
+        await ctx.reply("That channel is not an active ticket.")
+        return
+
+    await channel.send(
+        "Staff opened the manual demo review.",
+        view=ReviewButtonView()
+    )
+
+    await ctx.reply(
+        "Review button sent in the ticket. "
+        "Click it to open the reference form."
+    )
+
+
+@bot.command(name="close")
+async def close(ctx):
+
+    if not is_staff(ctx.author):
+        await ctx.reply("Staff only.")
+        return
+
+    if ctx.channel.id not in deals:
+        await ctx.reply("This is not an active ticket.")
+        return
+
+    deals.pop(ctx.channel.id, None)
+
+    await ctx.reply("Closing ticket...")
+    await ctx.channel.delete(
+        reason=f"Closed by {ctx.author}"
+    )
+
+
+# ================= STARTUP =================
 
 @bot.event
 async def on_ready():
 
-    print("--------------------------------")
-    print(f"Logged in as: {bot.user}")
-    print("ESCROW AUTO MM is online.")
-    print("--------------------------------")
+    print(f"Logged in as {bot.user}")
+
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} slash commands.")
+    except Exception as error:
+        print(f"Command sync error: {error}")
 
 
 if not TOKEN:
-
-    raise RuntimeError(
-        "DISCORD_TOKEN environment variable is missing."
-    )
+    raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
 
 bot.run(TOKEN)
